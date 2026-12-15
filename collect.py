@@ -39,14 +39,16 @@ def parse_args(argv=None):
     parser.add_argument("--store-extra", action=argparse.BooleanOptionalAction)
     pilot = parser.add_argument_group("interval pilot")
     pilot.add_argument("--pilot", action="store_true", help="use the interval pilot at length 16 or below")
+    pilot.add_argument("--reference", action="store_true",
+                       help="use the long search preset: 131072 states and 4 hours per text")
     pilot.add_argument("--epsilon", type=float, help="target width in nats per text (default 0.1)")
-    pilot.add_argument("--max-states", type=int, help="unique query limit per text (default 4096)")
-    pilot.add_argument("--seconds-per-text", type=float, help="time limit per text (default 300)")
-    pilot.add_argument("--checkpoint-rows", type=int, help="maximum rows per checkpoint (default 64)")
+    pilot.add_argument("--max-states", type=int, help="unique query limit per text (short pilot: 4096)")
+    pilot.add_argument("--seconds-per-text", type=float, help="time limit per text (short pilot: 300)")
+    pilot.add_argument("--checkpoint-rows", type=int, help="maximum rows per checkpoint (short pilot: 64)")
     args = parser.parse_args(argv)
     if not 1 <= args.n <= 128:
         parser.error("--n must be between 1 and 128")
-    args.pilot = args.pilot or args.n > 16
+    args.pilot = args.pilot or args.reference or args.n > 16
     if args.prompts is None:
         if not args.pilot:
             parser.error("--prompts is required for exhaustive collection")
@@ -69,6 +71,8 @@ def parse_args(argv=None):
     if not math.isfinite(args.temperature) or args.temperature <= 0:
         parser.error("--temperature must be finite and positive")
     pilot_defaults = dict(epsilon=0.1, max_states=4096, seconds_per_text=300.0, checkpoint_rows=64)
+    if args.reference:
+        pilot_defaults.update(max_states=1 << 17, seconds_per_text=4 * 3600.0, checkpoint_rows=512)
     for name, default in pilot_defaults.items():
         option = "--" + name.replace("_", "-")
         value = getattr(args, name)

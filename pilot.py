@@ -9,6 +9,7 @@ import platform
 import time
 
 from intervals import LOG_MARGIN, PartialGraph, bits, run_trial
+from ram import LinuxRam, RamProfile, mib
 
 
 def make_query(response_logits, prompt, target, temperature, device):
@@ -80,13 +81,13 @@ def run(args):
     summary_path = args.out / "summary.json"
     code = Path(__file__).resolve().parent
     summary = dict(
-        kind="interval_timing_pilot", status="running",
+        kind="interval_reference" if args.reference else "interval_timing_pilot", status="running",
         settings={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         model=MODEL, model_revision=MODEL_REVISION, corpus=CORPUS, corpus_revision=CORPUS_REVISION,
         mask_token_id=MASK_ID, log_margin=LOG_MARGIN, python=platform.python_version(),
         numpy=np.__version__, torch=torch.__version__, cuda=torch.version.cuda,
         code_sha256={name: sha256((code / name).read_bytes()).hexdigest()
-                     for name in ("collect.py", "intervals.py", "pilot.py")},
+                     for name in ("collect.py", "intervals.py", "pilot.py", "ram.py")},
         planned_texts=2 * args.prompts, results=[],
     )
     write_json(summary_path, summary)
@@ -96,6 +97,7 @@ def run(args):
                        device_memory_bytes=torch.cuda.get_device_properties(device).total_memory,
                        setup_seconds=time.perf_counter() - started)
         write_json(summary_path, summary)
+        memory = LinuxRam()
         for prompt_id, (prompt, corpus) in enumerate(windows):
             target_started = time.perf_counter()
             seed = args.seed * 1_000_003 + prompt_id
@@ -119,9 +121,12 @@ def run(args):
                 query = make_query(response_logits, prompt, target, args.temperature, device)
                 torch.cuda.reset_peak_memory_stats(device)
                 graph = PartialGraph(args.n)
+                ram_profile = RamProfile(args.n, memory.read)
+                ram_profile.sample(0)
                 try:
                     with (directory / "trace.jsonl").open("w", encoding="utf-8") as trace:
                         def record(snapshot):
+                            snapshot["ram"] = ram_profile.sample(snapshot["unique_states"])
                             trace.write(json.dumps(finite_json(snapshot), allow_nan=False) + "\n")
                             trace.flush()
 
@@ -132,6 +137,7 @@ def run(args):
                     save_cache(directory / "transitions.npz", graph)
                 peak = torch.cuda.max_memory_allocated(device) / 2**20
                 summary["results"].append(dict(text_id=text_id, source=source, peak_allocated_mib=peak,
+                                               process_peak_rss_after_save_mib=mib(memory.read()["peak"]),
                                                generation_seconds=target_seconds, **finite_json(final)))
                 write_json(summary_path, summary)
                 print(f"  {final['stop_reason']}: {final['unique_states']:,} states | "
@@ -143,5 +149,9 @@ def run(args):
         raise
     finally:
         summary["reached_epsilon_within_limits"] = sum(r["stop_reason"] == "epsilon" for r in summary["results"])
+        estimates = [r["ram"]["estimated_total_states"] for r in summary["results"]
+                     if r["ram"]["estimated_total_states"] is not None]
+        summary["ram_capacity"] = dict(texts_with_estimate=len(estimates),
+                                       min_estimated_total_states=min(estimates, default=None))
         summary["wall_seconds"] = time.perf_counter() - started
         write_json(summary_path, summary)

@@ -32,6 +32,17 @@ class CollectorEntryPointTests(unittest.TestCase):
         self.assertEqual((args.epsilon, args.max_states, args.seconds_per_text), (0.1, 4096, 300.0))
         self.assertTrue(parse_args(["--pilot", "--n", "8", "--out", "smoke"]).pilot)
 
+    def test_reference_preset_uses_2_to_17_states_and_allows_overrides(self):
+        from collect import parse_args
+
+        command = ["--n", "128", "--reference", "--out", "reference-n128"]
+        args = parse_args(command)
+        self.assertTrue(args.pilot)
+        self.assertEqual((args.max_states, args.seconds_per_text, args.checkpoint_rows),
+                         (131_072, 14_400, 512))
+        shorter = parse_args(command + ["--max-states", "100", "--seconds-per-text", "60"])
+        self.assertEqual((shorter.max_states, shorter.seconds_per_text), (100, 60))
+
 
 class SparseIntervalTests(unittest.TestCase):
     def test_partial_caches_bracket_sum_over_orders(self):
