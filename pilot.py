@@ -41,7 +41,7 @@ def make_query(response_logits, prompt, target, temperature, device):
             masked_logits = logits[gpu_indices[:, None], gpu_positions]
             true_tokens = targets[gpu_positions]
             stats = batch_stats(masked_logits, true_tokens, torch.zeros_like(true_tokens, dtype=torch.bool),
-                                temperature, False, False, keep_fp64=True)
+                                temperature, False, False, keep_fp64=True, sampler_weights=True)
             for index, logk in zip(indices, stats["logq"] + stats["logsel"]):
                 rows[index] = logk.tolist()
         return rows

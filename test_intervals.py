@@ -1,5 +1,5 @@
 import importlib.util
-from itertools import permutations
+from itertools import permutations, product
 import math
 import random
 from pathlib import Path
@@ -42,6 +42,35 @@ class CollectorEntryPointTests(unittest.TestCase):
                          (131_072, 14_400, 512))
         shorter = parse_args(command + ["--max-states", "100", "--seconds-per-text", "60"])
         self.assertEqual((shorter.max_states, shorter.seconds_per_text), (100, 60))
+
+    def test_pilot_model_forward_shape_matches_generation(self):
+        import sys
+        from types import SimpleNamespace
+        import torch
+        from collect import MASK_ID, MASK_TOKEN, parse_args, prepare_model
+
+        batch_sizes = []
+
+        def forward(batch, logits_to_keep):
+            batch_sizes.append(len(batch))
+            return SimpleNamespace(logits=torch.zeros(len(batch), logits_to_keep, 3))
+
+        model = SimpleNamespace(eval=lambda: forward)
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.is_bf16_supported", return_value=True), \
+             patch("torch.cuda.get_device_name", return_value="CPU test double"), \
+             patch("collect.load_windows", return_value=[]), \
+             patch.dict(sys.modules, {
+                 "huggingface_hub": SimpleNamespace(snapshot_download=lambda *a, **k: "."),
+                 "transformers": SimpleNamespace(
+                     AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: SimpleNamespace(
+                         get_added_vocab=lambda: {MASK_TOKEN: MASK_ID})),
+                     AutoModel=SimpleNamespace(from_pretrained=lambda *a, **k: model)),
+             }):
+            args = parse_args(["--pilot", "--n", "3", "--batch-size", "2", "--out", "unused"])
+            _, _, logits = prepare_model(args)
+            self.assertEqual(logits(torch.zeros(2, 4, dtype=torch.long)).shape, (2, 3, 3))
+            self.assertEqual(batch_sizes, [1, 1])
 
 
 class SparseIntervalTests(unittest.TestCase):
@@ -183,13 +212,42 @@ class SparseIntervalTests(unittest.TestCase):
         for temperature in (1.0, 0.7):
             direct = batch_stats(toy_forward(torch.tensor(sequences)),
                                  torch.tensor([target] * len(masks)), revealed, temperature,
-                                 False, False, keep_fp64=True)
+                                 False, False, keep_fp64=True, sampler_weights=True)
             packed = make_query(toy_forward, prefix, target, temperature, "cpu")(masks)
             for i, row in enumerate(packed):
                 ref = (direct["logq"][i] + direct["logsel"][i])[~revealed[i]].tolist()
                 self.assertEqual(len(row), len(ref))
                 for a, b in zip(row, ref):
                     self.assertAlmostEqual(a, b, delta=1e-12)
+
+    @unittest.skipUnless(COLLECTOR_AVAILABLE, "CPU PyTorch and collector dependencies required")
+    def test_oracle_matches_every_proposal_including_ties_and_underflow(self):
+        import torch
+
+        logits = torch.tensor([[2., 1., 1.], [2., 1., 1.], [1., 3., -800.]], dtype=torch.float64)
+        target = [0, 1, 2]
+        masks = [7, 5, 2, 4]
+
+        def toy_forward(sequences):
+            return logits.expand(len(sequences), -1, -1)
+
+        for temperature in (1.0, 0.7, 2.0):
+            actual_rows = make_query(toy_forward, [0], target, temperature, "cpu")(masks)
+            for mask, row in zip(masks, actual_rows):
+                positions = [bit.bit_length() - 1 for bit in bits(mask)]
+                p = logits[positions].softmax(-1).tolist()
+                q = (logits[positions] / temperature).softmax(-1).tolist()
+                q = [[value / math.fsum(weights) for value in weights] for weights in q]
+                sums = [0.0] * len(positions)
+                for draws in product(range(3), repeat=len(positions)):
+                    winner = max(range(len(positions)), key=lambda j: (p[j][draws[j]], -j))
+                    if draws[winner] == target[positions[winner]]:
+                        sums[winner] += math.prod(q[j][token] for j, token in enumerate(draws))
+                for expected, actual in zip(sums, row):
+                    if expected == 0.0:
+                        self.assertEqual(actual, NEG_INF)
+                    else:
+                        self.assertAlmostEqual(actual, math.log(expected), delta=1e-11)
 
 
 if __name__ == "__main__":

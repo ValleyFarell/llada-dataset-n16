@@ -33,7 +33,7 @@ def parse_args(argv=None):
     parser.add_argument("--gen-per-prompt", type=int)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
-    parser.add_argument("--batch-size", type=int, help="maximum model rows per forward")
+    parser.add_argument("--batch-size", type=int, help="rows per forward for full collection, per query for the pilot")
     parser.add_argument("--shard-prompts", type=int, default=1)
     parser.add_argument("--store-pair", action=argparse.BooleanOptionalAction)
     parser.add_argument("--store-extra", action=argparse.BooleanOptionalAction)
@@ -143,7 +143,8 @@ def sample_continuations(response_logits, prompts, n, k, temperature, gen, devic
 
 
 @torch.inference_mode()
-def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair, *, keep_fp64=False):
+def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair, *, keep_fp64=False,
+                sampler_weights=False):
     # Use the sampler's FP64 softmax for comparisons. exp(log_softmax) can round a tie differently.
     rows, n, vocab = logits.shape
     logits = logits.double()
@@ -156,7 +157,14 @@ def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair,
         logq, q = tempered.log_softmax(-1), tempered.softmax(-1)
         del tempered
     scores = p.gather(-1, targets[..., None]).squeeze(-1)
-    stats = {"logq": logq.gather(-1, targets[..., None]).squeeze(-1)}
+    if sampler_weights:
+        # multinomial uses the computed nonnegative weights. In particular a
+        # zero from softmax underflow is impossible for this sampler.
+        totals = q.sum(-1)
+        proposal = q.gather(-1, targets[..., None]).squeeze(-1).log() - totals.log()
+    else:
+        proposal = logq.gather(-1, targets[..., None]).squeeze(-1)
+    stats = {"logq": proposal}
     if temperature != 1.0:
         stats["logp"] = logp.gather(-1, targets[..., None]).squeeze(-1)
     if store_extra:
@@ -175,7 +183,10 @@ def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair,
 
     positions = torch.arange(n, device=targets.device)
     rivals = (~revealed)[:, :, None] & (positions[:, None] != positions)
-    win = torch.where(positions[:, None] > positions, below(True), below(False)).clamp(0, 1)
+    win = torch.where(positions[:, None] > positions, below(True), below(False))
+    if sampler_weights:
+        win = win / totals[..., None]
+    win = win.clamp(0, 1)
     pair = torch.where(rivals, win, 1.0).log()  # [row, rival, candidate]
     stats["logsel"] = pair.sum(1)
     dtype = torch.float64 if keep_fp64 else torch.float32
@@ -282,7 +293,10 @@ def prepare_model(args):
     from transformers import AutoModel, AutoTokenizer
 
     device = torch.device("cuda:0")
-    print(f"GPU: {torch.cuda.get_device_name(device)} | {args.dtype} | batch size {args.batch_size}", flush=True)
+    # Match the forward shape used when sampling one answer on the pilot.
+    # Changing the model batch shape can change rounded BF16 logits.
+    forward_rows = 1 if args.pilot else args.batch_size
+    print(f"GPU: {torch.cuda.get_device_name(device)} | {args.dtype} | rows per forward {forward_rows}", flush=True)
     model_path = snapshot_download(MODEL, revision=MODEL_REVISION, max_workers=2,
                                    allow_patterns=["*.json", "*.py", "*.jinja", "*.safetensors"])
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -296,7 +310,7 @@ def prepare_model(args):
     @torch.inference_mode()
     def response_logits(sequences):
         logits = [model(batch, logits_to_keep=args.n).logits.float()
-                  for batch in sequences.split(args.batch_size)]
+                  for batch in sequences.split(forward_rows)]
         logits = logits[0] if len(logits) == 1 else torch.cat(logits)
         if not torch.isfinite(logits).all().item():
             raise RuntimeError(f"iLLaDA produced non-finite logits in {args.dtype}")
