@@ -1,6 +1,5 @@
 """Time a budgeted interval estimate on a small, fixed iLLaDA sample."""
 
-import argparse
 from hashlib import sha256
 import json
 import math
@@ -10,36 +9,6 @@ import platform
 import time
 
 from intervals import LOG_MARGIN, PartialGraph, bits, run_trial
-
-
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="new directory for this pilot")
-    parser.add_argument("--n", type=int, default=128)
-    parser.add_argument("--prompts", type=int, default=2, help="one corpus and one generated text per prompt")
-    parser.add_argument("--prefix-len", type=int, default=64)
-    parser.add_argument("--split", choices=["train", "heldout"], default="heldout")
-    parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
-    parser.add_argument("--batch-size", type=int, default=2, help="maximum model rows per GPU batch")
-    parser.add_argument("--checkpoint-rows", type=int, default=64,
-                        help="maximum new states per checkpoint after the witness")
-    parser.add_argument("--epsilon", type=float, default=0.1, help="target width in nats per text")
-    parser.add_argument("--max-states", type=int, default=4096, help="maximum unique queries per text")
-    parser.add_argument("--seconds-per-text", type=float, default=300.0)
-    args = parser.parse_args()
-    if not 1 <= args.n <= 128:
-        parser.error("--n must be between 1 and 128")
-    if min(args.prompts, args.prefix_len, args.batch_size, args.checkpoint_rows, args.max_states) < 1:
-        parser.error("prompts, prefix length, batch size, checkpoint rows and max states must be positive")
-    if args.seed < 0:
-        parser.error("--seed must be nonnegative")
-    for name in ("epsilon", "temperature", "seconds_per_text"):
-        value = getattr(args, name)
-        if not math.isfinite(value) or value <= 0:
-            parser.error(f"{name.replace('_', '-')} must be finite and positive")
-    return args
 
 
 def make_query(response_logits, prompt, target, temperature, device):
@@ -176,7 +145,3 @@ def run(args):
         summary["reached_epsilon_within_limits"] = sum(r["stop_reason"] == "epsilon" for r in summary["results"])
         summary["wall_seconds"] = time.perf_counter() - started
         write_json(summary_path, summary)
-
-
-if __name__ == "__main__":
-    run(parse_args())

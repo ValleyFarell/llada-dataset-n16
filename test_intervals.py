@@ -5,9 +5,32 @@ import random
 from pathlib import Path
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 from intervals import LOG_MARGIN, NEG_INF, PartialGraph, TailBounds, bits, logadd, run_trial
 from pilot import make_query, save_cache
+
+COLLECTOR_AVAILABLE = all(importlib.util.find_spec(name) for name in ("torch", "filelock", "numpy"))
+
+
+@unittest.skipUnless(COLLECTOR_AVAILABLE, "CPU PyTorch and collector dependencies required")
+class CollectorEntryPointTests(unittest.TestCase):
+    def test_existing_server_command_and_n128_pilot(self):
+        from collect import main, parse_args
+
+        old = parse_args(["--prompts", "100", "--out", "original"])
+        self.assertEqual((old.n, old.split, old.seed, old.batch_size, old.gen_per_prompt),
+                         (16, "train", 0, 32, 2))
+        self.assertFalse(old.pilot)
+        self.assertTrue(old.store_pair and old.store_extra)
+        with patch("pilot.run") as run:
+            main(["--n", "128", "--split", "heldout", "--seed", "1",
+                  "--prompts", "2", "--out", "pilot-n128"])
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual((args.n, args.prompts, args.gen_per_prompt, args.batch_size), (128, 2, 1, 2))
+        self.assertEqual((args.epsilon, args.max_states, args.seconds_per_text), (0.1, 4096, 300.0))
+        self.assertTrue(parse_args(["--pilot", "--n", "8", "--out", "smoke"]).pilot)
 
 
 class SparseIntervalTests(unittest.TestCase):
@@ -130,8 +153,7 @@ class SparseIntervalTests(unittest.TestCase):
         self.assertEqual(zero["stop_reason"], "zero_mass")
         self.assertFalse(zero["within_epsilon"])
 
-    @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("filelock")
-                         and importlib.util.find_spec("numpy"), "CPU PyTorch and collector dependencies required")
+    @unittest.skipUnless(COLLECTOR_AVAILABLE, "CPU PyTorch and collector dependencies required")
     def test_packed_gpu_oracle_layout_against_original_stats_on_cpu(self):
         import torch
         from collect import MASK_ID, batch_stats

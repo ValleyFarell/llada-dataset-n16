@@ -1,4 +1,4 @@
-"""Collect iLLaDA subset transition tables in the original LLaDA Kaggle NPZ format."""
+"""Collect iLLaDA transitions or time the interval estimator on longer answers."""
 
 import argparse
 import json
@@ -22,30 +22,65 @@ MASK_ID = 5
 GEN_PROMPTS_PER_BATCH = 32
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--prompts", type=int, required=True)
-    parser.add_argument("--n", type=int, default=16, help="response length; use 5 or 8 for a smoke run")
-    parser.add_argument("--split", choices=["train", "heldout"], default="train")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--prompts", type=int, help="number of prompts (default 2 for the interval pilot)")
+    parser.add_argument("--n", type=int, default=16, help="response length (over 16 selects the interval pilot)")
+    parser.add_argument("--split", choices=["train", "heldout"])
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--prefix-len", type=int, default=64)
-    parser.add_argument("--gen-per-prompt", type=int, default=2)
+    parser.add_argument("--gen-per-prompt", type=int)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
-    parser.add_argument("--batch-size", type=int, default=32, help="maximum model rows per forward")
+    parser.add_argument("--batch-size", type=int, help="maximum model rows per forward")
     parser.add_argument("--shard-prompts", type=int, default=1)
-    parser.add_argument("--store-pair", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--store-extra", action=argparse.BooleanOptionalAction, default=True)
-    args = parser.parse_args()
-    if not 1 <= args.n <= 16:
-        parser.error("--n must be between 1 and 16")
+    parser.add_argument("--store-pair", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--store-extra", action=argparse.BooleanOptionalAction)
+    pilot = parser.add_argument_group("interval pilot")
+    pilot.add_argument("--pilot", action="store_true", help="use the interval pilot at length 16 or below")
+    pilot.add_argument("--epsilon", type=float, help="target width in nats per text (default 0.1)")
+    pilot.add_argument("--max-states", type=int, help="unique query limit per text (default 4096)")
+    pilot.add_argument("--seconds-per-text", type=float, help="time limit per text (default 300)")
+    pilot.add_argument("--checkpoint-rows", type=int, help="maximum rows per checkpoint (default 64)")
+    args = parser.parse_args(argv)
+    if not 1 <= args.n <= 128:
+        parser.error("--n must be between 1 and 128")
+    args.pilot = args.pilot or args.n > 16
+    if args.prompts is None:
+        if not args.pilot:
+            parser.error("--prompts is required for exhaustive collection")
+        args.prompts = 2
+    args.split = args.split or ("heldout" if args.pilot else "train")
+    if args.seed is None:
+        args.seed = 1 if args.pilot else 0
+    if args.batch_size is None:
+        args.batch_size = 2 if args.pilot else 32
+    if args.gen_per_prompt is None:
+        args.gen_per_prompt = 1 if args.pilot else 2
+    if args.store_pair is None:
+        args.store_pair = not args.pilot
+    if args.store_extra is None:
+        args.store_extra = not args.pilot
     if min(args.prompts, args.prefix_len, args.batch_size, args.shard_prompts) < 1:
         parser.error("prompts, prefix length, batch size and shard size must be positive")
     if args.gen_per_prompt < 0 or args.seed < 0:
         parser.error("generation count and seed must be nonnegative")
     if not math.isfinite(args.temperature) or args.temperature <= 0:
         parser.error("--temperature must be finite and positive")
+    pilot_defaults = dict(epsilon=0.1, max_states=4096, seconds_per_text=300.0, checkpoint_rows=64)
+    for name, default in pilot_defaults.items():
+        option = "--" + name.replace("_", "-")
+        value = getattr(args, name)
+        if args.pilot:
+            if value is None:
+                setattr(args, name, default)
+            elif value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
+                parser.error(f"{option} must be finite and positive")
+        elif value is not None:
+            parser.error(f"{option} is only supported by the interval pilot")
+    if args.pilot and (args.gen_per_prompt != 1 or args.shard_prompts != 1 or args.store_pair or args.store_extra):
+        parser.error("The interval pilot uses one generation per prompt and saves sparse logK rows")
     return args
 
 
@@ -315,8 +350,13 @@ def collect(args):
         print(f"Saved {path} ({path.stat().st_size / 2**20:.1f} MiB)", flush=True)
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    if args.pilot:
+        from pilot import run
+
+        run(args)
+        return
     args.out.mkdir(parents=True, exist_ok=True)
     lock = FileLock(args.out / ".collect.lock")
     try:
