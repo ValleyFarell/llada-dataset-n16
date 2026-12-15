@@ -104,7 +104,7 @@ def sample_continuations(response_logits, prompts, n, k, temperature, gen, devic
 
 
 @torch.inference_mode()
-def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair):
+def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair, *, keep_fp64=False):
     # Use the sampler's FP64 softmax for comparisons. exp(log_softmax) can round a tie differently.
     rows, n, vocab = logits.shape
     logits = logits.double()
@@ -139,9 +139,10 @@ def batch_stats(logits, targets, revealed, temperature, store_extra, store_pair)
     win = torch.where(positions[:, None] > positions, below(True), below(False)).clamp(0, 1)
     pair = torch.where(rivals, win, 1.0).log()  # [row, rival, candidate]
     stats["logsel"] = pair.sum(1)
-    result = {k: v.masked_fill(revealed, torch.nan).float().cpu().numpy() for k, v in stats.items()}
+    dtype = torch.float64 if keep_fp64 else torch.float32
+    result = {k: v.masked_fill(revealed, torch.nan).to(dtype).cpu().numpy() for k, v in stats.items()}
     if store_pair:
-        result["logF"] = pair.transpose(1, 2).masked_fill(revealed[..., None], torch.nan).float().cpu().numpy()
+        result["logF"] = pair.transpose(1, 2).masked_fill(revealed[..., None], torch.nan).to(dtype).cpu().numpy()
     return result
 
 
@@ -232,6 +233,39 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def prepare_model(args):
+    """Load the pinned tokenizer, corpus windows and batched iLLaDA forward."""
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is unavailable. Install the CUDA PyTorch build and check nvidia-smi.")
+    if args.dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
+        raise SystemExit("This GPU does not support bfloat16. Pass --dtype float16 with a new --out.")
+    from huggingface_hub import snapshot_download
+    from transformers import AutoModel, AutoTokenizer
+
+    device = torch.device("cuda:0")
+    print(f"GPU: {torch.cuda.get_device_name(device)} | {args.dtype} | batch size {args.batch_size}", flush=True)
+    model_path = snapshot_download(MODEL, revision=MODEL_REVISION, max_workers=2,
+                                   allow_patterns=["*.json", "*.py", "*.jinja", "*.safetensors"])
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    if tokenizer.get_added_vocab().get(MASK_TOKEN) != MASK_ID:
+        raise RuntimeError(f"Expected {MASK_TOKEN} at token ID {MASK_ID} in the iLLaDA tokenizer")
+    windows = load_windows(tokenizer, args)
+    model = AutoModel.from_pretrained(model_path, trust_remote_code=True, use_safetensors=True,
+                                      dtype=getattr(torch, args.dtype), device_map={"": 0},
+                                      attn_implementation="sdpa").eval()
+
+    @torch.inference_mode()
+    def response_logits(sequences):
+        logits = [model(batch, logits_to_keep=args.n).logits.float()
+                  for batch in sequences.split(args.batch_size)]
+        logits = logits[0] if len(logits) == 1 else torch.cat(logits)
+        if not torch.isfinite(logits).all().item():
+            raise RuntimeError(f"iLLaDA produced non-finite logits in {args.dtype}")
+        return logits
+
+    return windows, device, response_logits
+
+
 def collect(args):
     keys = ["logq", "logsel"]
     if args.temperature != 1.0:
@@ -263,34 +297,7 @@ def collect(args):
     print(f"Shards: {done}/{len(paths)} complete", flush=True)
     if not pending:
         return
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is unavailable. Install the CUDA PyTorch build and check nvidia-smi.")
-    if args.dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
-        raise SystemExit("This GPU does not support bfloat16. Pass --dtype float16 with a new --out.")
-    from huggingface_hub import snapshot_download
-    from transformers import AutoModel, AutoTokenizer
-
-    device = torch.device("cuda:0")
-    print(f"GPU: {torch.cuda.get_device_name(device)} | {args.dtype} | batch size {args.batch_size}", flush=True)
-    model_path = snapshot_download(MODEL, revision=MODEL_REVISION, max_workers=2,
-                                   allow_patterns=["*.json", "*.py", "*.jinja", "*.safetensors"])
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    if tokenizer.get_added_vocab().get(MASK_TOKEN) != MASK_ID:
-        raise RuntimeError(f"Expected {MASK_TOKEN} at token ID {MASK_ID} in the iLLaDA tokenizer")
-    windows = load_windows(tokenizer, args)
-    model = AutoModel.from_pretrained(model_path, trust_remote_code=True, use_safetensors=True,
-                                      dtype=getattr(torch, args.dtype), device_map={"": 0},
-                                      attn_implementation="sdpa").eval()
-
-    @torch.inference_mode()
-    def response_logits(sequences):
-        logits = [model(batch, logits_to_keep=args.n).logits.float()
-                  for batch in sequences.split(args.batch_size)]
-        logits = logits[0] if len(logits) == 1 else torch.cat(logits)
-        if not torch.isfinite(logits).all().item():
-            raise RuntimeError(f"iLLaDA produced non-finite logits in {args.dtype}")
-        return logits
-
+    windows, device, response_logits = prepare_model(args)
     with torch.inference_mode():
         probe = torch.tensor([windows[0][0] + [MASK_ID] * args.n], device=device)
         response_logits(probe)
