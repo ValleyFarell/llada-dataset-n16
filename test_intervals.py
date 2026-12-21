@@ -7,7 +7,7 @@ import unittest
 from uuid import uuid4
 from unittest.mock import patch
 
-from intervals import LOG_MARGIN, NEG_INF, PartialGraph, TailBounds, bits, logadd, run_trial
+from intervals import LOG_MARGIN, NEG_INF, PartialGraph, TailBounds, bits, logadd, run_trial, stratified_exits
 from pilot import make_query, save_cache
 
 COLLECTOR_AVAILABLE = all(importlib.util.find_spec(name) for name in ("torch", "filelock", "numpy"))
@@ -30,6 +30,9 @@ class CollectorEntryPointTests(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertEqual((args.n, args.prompts, args.gen_per_prompt, args.batch_size), (128, 2, 1, 2))
         self.assertEqual((args.epsilon, args.max_states, args.seconds_per_text), (0.1, 4096, 300.0))
+        self.assertEqual(args.interval_search, "frontier")
+        stratified = parse_args(["--n", "128", "--out", "smoke", "--interval-search", "stratified_residual"])
+        self.assertEqual((stratified.interval_search, stratified.checkpoint_rows), ("stratified_residual", 512))
         self.assertTrue(parse_args(["--pilot", "--n", "8", "--out", "smoke"]).pilot)
 
     def test_reference_preset_uses_2_to_17_states_and_allows_overrides(self):
@@ -166,6 +169,85 @@ class SparseIntervalTests(unittest.TestCase):
             finally:
                 path.unlink(missing_ok=True)
                 path.with_suffix(".tmp").unlink(missing_ok=True)
+
+    def test_strata_cover_equal_mass_groups_without_linear_underflow(self):
+        scores = [(state, -3000.0) for state in range(24)]
+        total = -3000.0 + math.log(len(scores))
+        for seed in range(20):
+            selected = stratified_exits(iter(scores), total, 6, random.Random(seed))
+            self.assertEqual([state // 4 for state in selected], list(range(6)))
+
+    def test_stratified_boundary_and_repeated_heavy_exit(self):
+        rng = random.Random(12)
+        with patch.object(rng, "random", return_value=0.0):
+            self.assertEqual(stratified_exits([(1, 0.), (2, 0.)], math.log(2), 2, rng), [1, 2])
+        self.assertEqual(stratified_exits([(7, -3000.)], -3000., 4, rng), [7] * 4)
+
+    def test_stratified_timeout_flushes_all_rows_from_partial_round(self):
+        graph = PartialGraph(6)
+        replay = PartialGraph(6)
+        now = 0
+
+        def query(masks):
+            nonlocal now
+            now += len(masks)
+            rows = [[-math.log(2 * mask.bit_count())] * mask.bit_count() for mask in masks]
+            replay.add_rows(masks, rows)
+            return rows
+
+        result = run_trial(graph, query, epsilon=0.1, max_states=63, seconds=17, batch_size=1,
+                           checkpoint_rows=24, stratified_rng=random.Random(3), clock=lambda: now)
+        self.assertEqual(result["phase"], "stratified_residual")
+        self.assertEqual(result["stop_reason"], "time_limit")
+        self.assertEqual(result["unique_states"], 17)
+        lower, upper, _ = replay.assess(4)
+        self.assertAlmostEqual(result["log_lower"], lower, places=12)
+        self.assertAlmostEqual(result["log_upper"], upper, places=12)
+        self.assertEqual(graph.frontier.keys(), replay.frontier.keys())
+        for state, mass in replay.frontier.items():
+            self.assertAlmostEqual(graph.frontier[state], mass, places=12)
+
+    def test_stratified_completions_tighten_bounds_for_two_128_bit_paths(self):
+        graph = PartialGraph(128)
+        queried = []
+        snapshots = []
+
+        def query(masks):
+            queried.extend(masks)
+            return [[math.log(0.6)] + [NEG_INF] * 126 + [math.log(0.4)] if mask == graph.root else
+                    [NEG_INF] * (mask.bit_count() - 1) + [math.log(0.5)] for mask in masks]
+
+        result = run_trial(graph, query, epsilon=0.1, max_states=512, seconds=10, batch_size=2,
+                           checkpoint_rows=128, stratified_rng=random.Random(42),
+                           on_checkpoint=snapshots.append)
+        self.assertEqual(len(queried), len(set(queried)))
+        self.assertEqual(result["phase"], "stratified_residual")
+        self.assertEqual(result["stop_reason"], "epsilon")
+        exact = 127 * math.log(0.5)
+        self.assertGreater(snapshots[0]["width_nats"], 0.1)
+        for snapshot in snapshots:
+            self.assertLessEqual(snapshot["log_lower"], exact)
+            self.assertGreaterEqual(snapshot["log_upper"], exact)
+        self.assertLessEqual(result["width_nats"], 0.1)
+
+    def test_stratified_rounds_allow_partial_paths_without_exceeding_limits(self):
+        graph = PartialGraph(6)
+        snapshots = []
+
+        def query(masks):
+            return [[-math.log(2 * mask.bit_count())] * mask.bit_count() for mask in masks]
+
+        result = run_trial(graph, query, epsilon=0.1, max_states=18, seconds=10, batch_size=2,
+                           checkpoint_rows=3, stratified_rng=random.Random(42),
+                           on_checkpoint=snapshots.append)
+        self.assertEqual(result["stop_reason"], "state_limit")
+        self.assertEqual(result["unique_states"], 18)
+        exact = -6 * math.log(2)
+        for before, after in zip(snapshots, snapshots[1:]):
+            self.assertLessEqual(after["log_lower"], exact)
+            self.assertGreaterEqual(after["log_upper"], exact)
+            if after["phase"] == "stratified_residual":
+                self.assertIn(after["unique_states"] - before["unique_states"], range(1, 4))
 
     def test_limiting_resources_and_distinct_zero_mass(self):
         def flat(masks):

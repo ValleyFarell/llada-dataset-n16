@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import platform
+from random import Random
 import time
 
 from intervals import LOG_MARGIN, PartialGraph, bits, run_trial
@@ -49,19 +50,21 @@ def make_query(response_logits, prompt, target, temperature, device):
     return query
 
 
-def save_cache(path, graph):
+def save_cache(path, graph, *, states=None, **metadata):
     import numpy as np
 
     byte_width = (graph.n + 7) // 8
-    masks = np.empty((len(graph.rows), byte_width), np.uint8)
-    values = np.full((len(graph.rows), graph.n), -np.inf, np.float64)
-    for index, (mask, row) in enumerate(graph.rows.items()):
+    if states is None:
+        states = graph.rows
+    masks = np.empty((len(states), byte_width), np.uint8)
+    values = np.full((len(states), graph.n), -np.inf, np.float64)
+    for index, mask in enumerate(states):
         masks[index] = list(mask.to_bytes(byte_width, "little"))
         positions = [bit.bit_length() - 1 for bit in bits(mask)]
-        values[index, positions] = row
+        values[index, positions] = graph.rows[mask]
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as stream:
-        np.savez_compressed(stream, remaining_mask_le=masks, logk=values)
+        np.savez_compressed(stream, remaining_mask_le=masks, logk=values, **metadata)
     os.replace(tmp, path)
 
 
@@ -70,26 +73,32 @@ def finite_json(snapshot):
     return {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in snapshot.items()}
 
 
-def run(args):
+def run_metadata(args, kind, extra_files=()):
     import numpy as np
     import torch
-    from collect import (CORPUS, CORPUS_REVISION, MASK_ID, MODEL, MODEL_REVISION,
-                         prepare_model, sample_continuations, write_json)
+    from collect import CORPUS, CORPUS_REVISION, MASK_ID, MODEL, MODEL_REVISION
 
-    started = time.perf_counter()
-    args.out.mkdir(parents=True, exist_ok=False)
-    summary_path = args.out / "summary.json"
     code = Path(__file__).resolve().parent
-    summary = dict(
-        kind="interval_reference" if args.reference else "interval_timing_pilot", status="running",
+    return dict(
+        kind=kind, status="running",
         settings={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         model=MODEL, model_revision=MODEL_REVISION, corpus=CORPUS, corpus_revision=CORPUS_REVISION,
         mask_token_id=MASK_ID, log_margin=LOG_MARGIN, python=platform.python_version(),
         numpy=np.__version__, torch=torch.__version__, cuda=torch.version.cuda,
         code_sha256={name: sha256((code / name).read_bytes()).hexdigest()
-                     for name in ("collect.py", "intervals.py", "pilot.py", "ram.py")},
+                     for name in ("collect.py", "intervals.py", "pilot.py", "ram.py", *extra_files)},
         planned_texts=2 * args.prompts, results=[],
     )
+
+
+def run(args):
+    import torch
+    from collect import MASK_ID, prepare_model, sample_continuations, write_json
+
+    started = time.perf_counter()
+    args.out.mkdir(parents=True, exist_ok=False)
+    summary_path = args.out / "summary.json"
+    summary = run_metadata(args, "interval_reference" if args.reference else "interval_timing_pilot")
     write_json(summary_path, summary)
     try:
         windows, device, response_logits = prepare_model(args)
@@ -121,6 +130,9 @@ def run(args):
                 query = make_query(response_logits, prompt, target, args.temperature, device)
                 torch.cuda.reset_peak_memory_stats(device)
                 graph = PartialGraph(args.n)
+                stratified_rng = None
+                if args.interval_search == "stratified_residual":
+                    stratified_rng = Random(2 * seed + (source == "generated"))
                 ram_profile = RamProfile(args.n, memory.read)
                 ram_profile.sample(0)
                 try:
@@ -132,7 +144,8 @@ def run(args):
 
                         final = run_trial(graph, query, epsilon=args.epsilon, max_states=args.max_states,
                                           seconds=args.seconds_per_text, batch_size=args.batch_size,
-                                          checkpoint_rows=args.checkpoint_rows, on_checkpoint=record)
+                                          checkpoint_rows=args.checkpoint_rows, on_checkpoint=record,
+                                          stratified_rng=stratified_rng)
                 finally:
                     save_cache(directory / "transitions.npz", graph)
                 peak = torch.cuda.max_memory_allocated(device) / 2**20

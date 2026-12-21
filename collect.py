@@ -39,16 +39,32 @@ def parse_args(argv=None):
     parser.add_argument("--store-extra", action=argparse.BooleanOptionalAction)
     pilot = parser.add_argument_group("interval pilot")
     pilot.add_argument("--pilot", action="store_true", help="use the interval pilot at length 16 or below")
-    pilot.add_argument("--reference", action="store_true",
-                       help="use the long search preset: 131072 states and 4 hours per text")
+    mode = pilot.add_mutually_exclusive_group()
+    mode.add_argument("--reference", action="store_true",
+                      help="use the long search preset: 131072 states and 4 hours per text")
+    mode.add_argument("--until-converged", action="store_true",
+                      help="search without time or state caps and update progress/index.html")
+    pilot.add_argument("--resume", action="store_true",
+                       help="resume an interrupted --until-converged run in its --out directory")
     pilot.add_argument("--epsilon", type=float, help="target width in nats per text (default 0.1)")
     pilot.add_argument("--max-states", type=int, help="unique query limit per text (short pilot: 4096)")
     pilot.add_argument("--seconds-per-text", type=float, help="time limit per text (short pilot: 300)")
-    pilot.add_argument("--checkpoint-rows", type=int, help="maximum rows per checkpoint (short pilot: 64)")
+    pilot.add_argument("--checkpoint-rows", type=int,
+                       help="rows per refinement round (short pilot: 64, at least 4*n by default for stratified sampling)")
+    pilot.add_argument("--interval-search", choices=["frontier", "stratified_residual"],
+                       help="which states to query for strict bounds (default: frontier)")
     args = parser.parse_args(argv)
     if not 1 <= args.n <= 128:
         parser.error("--n must be between 1 and 128")
-    args.pilot = args.pilot or args.reference or args.n > 16
+    args.pilot = args.pilot or args.reference or args.until_converged or args.n > 16
+    if args.resume and not args.until_converged:
+        parser.error("--resume requires --until-converged")
+    if args.until_converged and (args.max_states is not None or args.seconds_per_text is not None):
+        parser.error("--until-converged cannot be combined with --max-states or --seconds-per-text")
+    if args.interval_search is not None and not args.pilot:
+        parser.error("--interval-search is only supported by the interval pilot")
+    if args.pilot and args.interval_search is None:
+        args.interval_search = "frontier"
     if args.prompts is None:
         if not args.pilot:
             parser.error("--prompts is required for exhaustive collection")
@@ -73,6 +89,10 @@ def parse_args(argv=None):
     pilot_defaults = dict(epsilon=0.1, max_states=4096, seconds_per_text=300.0, checkpoint_rows=64)
     if args.reference:
         pilot_defaults.update(max_states=1 << 17, seconds_per_text=4 * 3600.0, checkpoint_rows=512)
+    if args.until_converged:
+        pilot_defaults.update(max_states=None, seconds_per_text=None, checkpoint_rows=512)
+    if args.interval_search == "stratified_residual":
+        pilot_defaults["checkpoint_rows"] = max(pilot_defaults["checkpoint_rows"], 4 * args.n)
     for name, default in pilot_defaults.items():
         option = "--" + name.replace("_", "-")
         value = getattr(args, name)
@@ -370,6 +390,17 @@ def collect(args):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.until_converged:
+        from convergence import run
+
+        if args.resume:
+            if not (args.out / "summary.json").is_file():
+                raise SystemExit("--resume needs an existing run with summary.json")
+        else:
+            args.out.mkdir(parents=True, exist_ok=False)
+        with FileLock(args.out / ".collect.lock", timeout=0):
+            run(args)
+        return
     if args.pilot:
         from pilot import run
 
